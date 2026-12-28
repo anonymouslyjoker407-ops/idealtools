@@ -6,6 +6,7 @@ import uuid
 import base64
 import threading
 from datetime import datetime, timezone
+from urllib.parse import quote
 
 import cv2
 import fitz
@@ -15,68 +16,92 @@ from PIL import Image, ImageOps
 from flask import Flask, request, jsonify, send_file, render_template_string
 
 app = Flask(__name__)
-app.config["MAX_CONTENT_LENGTH"] = 25 * 1024 * 1024
+app.config["MAX_CONTENT_LENGTH"] = 30 * 1024 * 1024
 
-# Persistent storage is the configured GitHub repository. No database/API service is used.
+# Required Render environment variables:
+# GITHUB_TOKEN = fine-grained token with Contents: Read and write
+# GITHUB_REPO  = owner/repository
+# Optional: GITHUB_BRANCH (defaults to main)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
-GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()  # owner/repository
+GITHUB_REPO = os.getenv("GITHUB_REPO", "").strip()
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip() or "main"
 GITHUB_API = "https://api.github.com"
+
 _http = requests.Session()
 _http.headers.update({
     "Accept": "application/vnd.github+json",
     "X-GitHub-Api-Version": "2022-11-28",
-    "Authorization": f"Bearer {GITHUB_TOKEN}"
+    "Authorization": f"Bearer {GITHUB_TOKEN}",
 })
 _repo_lock = threading.RLock()
-
-_ocr_engine = None
 _ocr_lock = threading.Lock()
+_ocr_engine = None
+
+
+def utc_now():
+    return datetime.now(timezone.utc).isoformat()
 
 
 def check_config():
-    if not GITHUB_TOKEN or not GITHUB_REPO or "/" not in GITHUB_REPO:
-        raise RuntimeError("GitHub storage is not configured. Set GITHUB_TOKEN and GITHUB_REPO=owner/repository.")
+    if not GITHUB_TOKEN:
+        raise RuntimeError("GITHUB_TOKEN is missing in Render Environment.")
+    if not GITHUB_REPO or not re.fullmatch(r"[^/\s]+/[^/\s]+", GITHUB_REPO):
+        raise RuntimeError("GITHUB_REPO must be in owner/repository format.")
 
 
 def gh_request(method, path, **kwargs):
     check_config()
     url = f"{GITHUB_API}/repos/{GITHUB_REPO}/{path.lstrip('/')}"
-    response = _http.request(method, url, timeout=45, **kwargs)
+    response = _http.request(method, url, timeout=60, **kwargs)
     if response.status_code >= 400:
         try:
-            message = response.json().get("message", response.text)
+            detail = response.json().get("message", response.text)
         except Exception:
-            message = response.text
-        raise RuntimeError(f"GitHub storage error ({response.status_code}): {message}")
+            detail = response.text
+        raise RuntimeError(f"GitHub API {response.status_code}: {detail}")
     if response.status_code == 204:
         return {}
     return response.json()
 
 
 def gh_get_file(path):
+    """Read a repository file, including images larger than 1 MB."""
     try:
-        data = gh_request("GET", f"contents/{path}", params={"ref": GITHUB_BRANCH})
-        raw = base64.b64decode(data["content"])
-        return raw, data.get("sha")
+        item = gh_request(
+            "GET",
+            f"contents/{quote(path, safe='/')}",
+            params={"ref": GITHUB_BRANCH},
+        )
     except RuntimeError as exc:
-        if "404" in str(exc):
+        if "GitHub API 404" in str(exc):
             return None, None
         raise
 
+    sha = item.get("sha")
+    content = item.get("content", "")
+    if content:
+        return base64.b64decode(content), sha
+
+    # GitHub Contents API may omit base64 content for larger files.
+    if not sha:
+        raise RuntimeError(f"GitHub returned no content or SHA for {path}.")
+    blob = gh_request("GET", f"git/blobs/{sha}")
+    if blob.get("encoding") != "base64" or not blob.get("content"):
+        raise RuntimeError(f"Could not download stored file: {path}")
+    return base64.b64decode(blob["content"]), sha
+
 
 def gh_put_file(path, content, message):
-    # GitHub Contents API creates or updates one file per commit.
     with _repo_lock:
-        _, sha = gh_get_file(path)
+        _, old_sha = gh_get_file(path)
         payload = {
-            "message": message,
+            "message": message[:200],
             "content": base64.b64encode(content).decode("ascii"),
-            "branch": GITHUB_BRANCH
+            "branch": GITHUB_BRANCH,
         }
-        if sha:
-            payload["sha"] = sha
-        return gh_request("PUT", f"contents/{path}", json=payload)
+        if old_sha:
+            payload["sha"] = old_sha
+        return gh_request("PUT", f"contents/{quote(path, safe='/')}", json=payload)
 
 
 def gh_delete_file(path, message):
@@ -84,9 +109,20 @@ def gh_delete_file(path, message):
         _, sha = gh_get_file(path)
         if not sha:
             return
-        gh_request("DELETE", f"contents/{path}", json={
-            "message": message, "sha": sha, "branch": GITHUB_BRANCH
-        })
+        gh_request(
+            "DELETE",
+            f"contents/{quote(path, safe='/')}",
+            json={"message": message[:200], "sha": sha, "branch": GITHUB_BRANCH},
+        )
+
+
+def get_branch_tree():
+    """Resolve branch -> commit -> tree SHA (a branch name is not a tree SHA)."""
+    branch_ref = quote(GITHUB_BRANCH, safe="")
+    ref_data = gh_request("GET", f"git/ref/heads/{branch_ref}")
+    commit_sha = ref_data["object"]["sha"]
+    commit = gh_request("GET", f"git/commits/{commit_sha}")
+    return commit["tree"]["sha"]
 
 
 def folder_path(folder_id):
@@ -99,28 +135,41 @@ def read_meta(folder_id):
     raw, _ = gh_get_file(f"{folder_path(folder_id)}/meta.json")
     if raw is None:
         raise ValueError("Folder not found.")
-    return json.loads(raw.decode("utf-8"))
+    meta = json.loads(raw.decode("utf-8"))
+    if not isinstance(meta.get("pages"), list):
+        meta["pages"] = []
+    return meta
 
 
 def save_meta(meta):
-    raw = json.dumps(meta, ensure_ascii=False, indent=2).encode("utf-8")
-    gh_put_file(f"{folder_path(meta['id'])}/meta.json", raw, f"Update scan folder: {meta['name']}")
+    meta["updated_at"] = utc_now()
+    payload = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gh_put_file(
+        f"{folder_path(meta['id'])}/meta.json",
+        payload,
+        f"Update scanner folder: {meta['name']}",
+    )
 
 
 def list_folders():
-    # One recursive tree request lists every folder metadata file.
-    tree = gh_request("GET", f"git/trees/{GITHUB_BRANCH}", params={"recursive": "1"})
+    tree_sha = get_branch_tree()
+    tree = gh_request("GET", f"git/trees/{tree_sha}", params={"recursive": "1"})
+    if tree.get("truncated"):
+        raise RuntimeError("GitHub repository tree is too large for one listing.")
     folders = []
     for item in tree.get("tree", []):
         path = item.get("path", "")
-        if path.startswith("scanner/") and path.endswith("/meta.json"):
-            try:
-                raw, _ = gh_get_file(path)
-                if raw:
-                    folders.append(json.loads(raw.decode("utf-8")))
-            except Exception:
-                continue
-    folders.sort(key=lambda x: x.get("updated_at", ""), reverse=True)
+        if item.get("type") != "blob" or not path.startswith("scanner/") or not path.endswith("/meta.json"):
+            continue
+        try:
+            blob = gh_request("GET", f"git/blobs/{item['sha']}")
+            raw = base64.b64decode(blob["content"])
+            meta = json.loads(raw.decode("utf-8"))
+            if isinstance(meta.get("pages"), list):
+                folders.append(meta)
+        except Exception:
+            app.logger.exception("Could not read folder metadata: %s", path)
+    folders.sort(key=lambda value: value.get("updated_at", ""), reverse=True)
     return folders
 
 
@@ -128,114 +177,166 @@ def get_ocr_engine():
     global _ocr_engine
     with _ocr_lock:
         if _ocr_engine is None:
-            # RapidOCR runs locally using ONNX Runtime; no OCR API or API key.
+            # Local OCR: no third-party OCR API key or external OCR service.
             from rapidocr_onnxruntime import RapidOCR
             _ocr_engine = RapidOCR()
     return _ocr_engine
 
 
-def enhance_document(image):
-    """Auto-orient, detect the largest page contour and apply perspective correction."""
-    image = ImageOps.exif_transpose(image).convert("RGB")
-    rgb = np.array(image)
-    h, w = rgb.shape[:2]
-    if max(h, w) > 2400:
-        scale = 2400 / max(h, w)
-        rgb = cv2.resize(rgb, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-        h, w = rgb.shape[:2]
+def run_ocr(image):
+    engine = get_ocr_engine()
+    result = engine(np.asarray(image.convert("RGB")))
+    rows = result[0] if isinstance(result, tuple) else result
+    output = []
+    for row in rows or []:
+        try:
+            box, text_value, score = row[0], str(row[1]).strip(), float(row[2])
+            if not text_value:
+                continue
+            points = [[float(point[0]), float(point[1])] for point in box]
+            output.append({"box": points, "text": text_value, "score": score})
+        except (TypeError, ValueError, IndexError):
+            continue
+    return output
+
+
+def enhance_document(source):
+    """Rotate from EXIF, detect a four-corner page and perspective-correct it."""
+    image = ImageOps.exif_transpose(source).convert("RGB")
+    rgb = np.asarray(image)
+    height, width = rgb.shape[:2]
+
+    # Bound processing size to control Render memory/CPU usage.
+    max_dimension = 2200
+    if max(height, width) > max_dimension:
+        scale = max_dimension / max(height, width)
+        rgb = cv2.resize(
+            rgb,
+            (max(1, int(width * scale)), max(1, int(height * scale))),
+            interpolation=cv2.INTER_AREA,
+        )
+        height, width = rgb.shape[:2]
 
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
-    blurred = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blurred, 45, 150)
+    smooth = cv2.GaussianBlur(gray, (5, 5), 0)
+    edges = cv2.Canny(smooth, 35, 120)
     contours, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
     contours = sorted(contours, key=cv2.contourArea, reverse=True)
 
-    page = None
-    for contour in contours[:20]:
+    corners = None
+    for contour in contours[:35]:
         perimeter = cv2.arcLength(contour, True)
-        approx = cv2.approxPolyDP(contour, 0.02 * perimeter, True)
-        if len(approx) == 4 and cv2.contourArea(approx) > (w * h * 0.12):
-            page = approx.reshape(4, 2).astype("float32")
+        approx = cv2.approxPolyDP(contour, 0.018 * perimeter, True)
+        area = cv2.contourArea(approx)
+        if len(approx) == 4 and area > width * height * 0.10:
+            corners = approx.reshape(4, 2).astype(np.float32)
             break
 
-    if page is not None:
-        points = np.zeros((4, 2), dtype="float32")
-        sums = page.sum(axis=1)
-        diffs = np.diff(page, axis=1).reshape(-1)
-        points[0] = page[np.argmin(sums)]
-        points[2] = page[np.argmax(sums)]
-        points[1] = page[np.argmin(diffs)]
-        points[3] = page[np.argmax(diffs)]
-        tl, tr, br, bl = points
-        width = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
-        height = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))
-        if width > 100 and height > 100:
-            target = np.array([[0, 0], [width - 1, 0],
-                               [width - 1, height - 1], [0, height - 1]], dtype="float32")
-            matrix = cv2.getPerspectiveTransform(points, target)
-            rgb = cv2.warpPerspective(rgb, matrix, (width, height),
-                                      borderMode=cv2.BORDER_REPLICATE)
+    if corners is not None:
+        ordered = np.zeros((4, 2), dtype=np.float32)
+        sums = corners.sum(axis=1)
+        diffs = np.diff(corners, axis=1).reshape(-1)
+        ordered[0] = corners[np.argmin(sums)]  # top-left
+        ordered[2] = corners[np.argmax(sums)]  # bottom-right
+        ordered[1] = corners[np.argmin(diffs)]  # top-right
+        ordered[3] = corners[np.argmax(diffs)]  # bottom-left
 
-    # Light document enhancement while preserving colour and avoiding aggressive thresholding.
+        tl, tr, br, bl = ordered
+        out_w = int(max(np.linalg.norm(br - bl), np.linalg.norm(tr - tl)))
+        out_h = int(max(np.linalg.norm(tr - br), np.linalg.norm(tl - bl)))
+        if 120 < out_w < 5000 and 120 < out_h < 7000:
+            target = np.array(
+                [[0, 0], [out_w - 1, 0], [out_w - 1, out_h - 1], [0, out_h - 1]],
+                dtype=np.float32,
+            )
+            transform = cv2.getPerspectiveTransform(ordered, target)
+            rgb = cv2.warpPerspective(
+                rgb, transform, (out_w, out_h), borderMode=cv2.BORDER_REPLICATE
+            )
+
+    # Mild local contrast enhancement; preserve colour and avoid harsh B/W conversion.
     lab = cv2.cvtColor(rgb, cv2.COLOR_RGB2LAB)
-    l, a, b = cv2.split(lab)
-    l = cv2.createCLAHE(clipLimit=1.5, tileGridSize=(8, 8)).apply(l)
-    rgb = cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB)
-    return Image.fromarray(rgb)
+    light, channel_a, channel_b = cv2.split(lab)
+    light = cv2.createCLAHE(clipLimit=1.4, tileGridSize=(8, 8)).apply(light)
+    enhanced = cv2.cvtColor(
+        cv2.merge((light, channel_a, channel_b)), cv2.COLOR_LAB2RGB
+    )
+    return Image.fromarray(enhanced)
 
 
-def run_ocr(image):
-    engine = get_ocr_engine()
-    result, _ = engine(np.array(image.convert("RGB")))
-    items = []
-    for row in (result or []):
-        try:
-            box, text_value, score = row
-            if str(text_value).strip():
-                points = [[float(p[0]), float(p[1])] for p in box]
-                items.append({"box": points, "text": str(text_value), "score": float(score)})
-        except Exception:
-            continue
-    return items
+def image_to_jpeg(image):
+    output = io.BytesIO()
+    image.save(output, format="JPEG", quality=90, optimize=True, progressive=True)
+    return output.getvalue()
 
 
-def page_to_pdf(image_bytes, ocr_items):
-    image = Image.open(io.BytesIO(image_bytes)).convert("RGB")
-    width, height = image.size
-    doc = fitz.open()
-    page = doc.new_page(width=width, height=height)
-    page.insert_image(fitz.Rect(0, 0, width, height), stream=image_bytes, keep_proportion=False)
-    # Invisible text layer makes printed OCR results searchable/selectable.
-    for item in ocr_items:
-        pts = item["box"]
-        x0 = max(0, min(p[0] for p in pts))
-        y0 = max(0, min(p[1] for p in pts))
-        x1 = min(width, max(p[0] for p in pts))
-        y1 = min(height, max(p[1] for p in pts))
-        if x1 <= x0 or y1 <= y0:
-            continue
-        text_value = item["text"]
-        fontsize = max(5, min(22, (y1 - y0) * 0.78))
-        try:
-            page.insert_text((x0, min(height - 1, y1 - 1)), text_value,
-                             fontsize=fontsize, fontname="helv",
-                             render_mode=3, overlay=True)
-        except Exception:
-            pass
-    output = doc.tobytes(deflate=True, garbage=4)
-    doc.close()
-    return output
+def save_scanned_page(folder_id, meta, image):
+    enhanced = enhance_document(image)
+    ocr_items = run_ocr(enhanced)
+    image_bytes = image_to_jpeg(enhanced)
+    page_id = uuid.uuid4().hex
+    image_path = f"{folder_path(folder_id)}/pages/{page_id}.jpg"
+
+    # Save image first; then update folder metadata.
+    gh_put_file(image_path, image_bytes, f"Add scanned page to {meta['name']}")
+    page = {
+        "id": page_id,
+        "order": len(meta["pages"]),
+        "ocr": ocr_items,
+        "ocr_text": "\n".join(item["text"] for item in ocr_items),
+        "created_at": utc_now(),
+        "width": enhanced.width,
+        "height": enhanced.height,
+    }
+    meta["pages"].append(page)
+    save_meta(meta)
+    return page
 
 
 def load_page(folder_id, page_id):
     meta = read_meta(folder_id)
-    page = next((p for p in meta["pages"] if p["id"] == page_id), None)
-    if not page:
+    page = next((item for item in meta["pages"] if item["id"] == page_id), None)
+    if page is None:
         raise ValueError("Page not found.")
     raw, _ = gh_get_file(f"{folder_path(folder_id)}/pages/{page_id}.jpg")
     if raw is None:
         raise ValueError("Page image is missing from GitHub.")
     return meta, page, raw
+
+
+def add_ocr_layer(page, page_meta, page_width, page_height):
+    """Insert invisible OCR text. Built-in Helvetica reliably supports basic Latin text."""
+    for item in page_meta.get("ocr", []):
+        points = item.get("box") or []
+        if len(points) < 4:
+            continue
+        x0 = max(0, min(float(point[0]) for point in points))
+        y0 = max(0, min(float(point[1]) for point in points))
+        x1 = min(page_width, max(float(point[0]) for point in points))
+        y1 = min(page_height, max(float(point[1]) for point in points))
+        if x1 <= x0 or y1 <= y0:
+            continue
+        text_value = str(item.get("text", "")).strip()
+        if not text_value:
+            continue
+        # Helvetica cannot encode Devanagari or all Unicode scripts.
+        # Keep unsupported strings in folder metadata rather than corrupting the PDF.
+        try:
+            text_value.encode("cp1252")
+        except UnicodeEncodeError:
+            continue
+        try:
+            fontsize = max(5, min(24, (y1 - y0) * 0.78))
+            page.insert_text(
+                (x0, min(page_height - 1, y1 - 1)),
+                text_value,
+                fontsize=fontsize,
+                fontname="helv",
+                render_mode=3,
+                overlay=True,
+            )
+        except Exception:
+            app.logger.exception("Could not insert OCR text layer")
 
 
 @app.get("/")
@@ -245,7 +346,11 @@ def home():
 
 @app.get("/api/health")
 def health():
-    return jsonify({"ok": True, "storage": "GitHub repository", "ocr": "RapidOCR local"})
+    try:
+        check_config()
+        return jsonify({"ok": True, "storage": "GitHub configured", "ocr": "Local RapidOCR"})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 503
 
 
 @app.get("/api/folders")
@@ -253,22 +358,29 @@ def api_folders():
     try:
         return jsonify({"folders": list_folders()})
     except Exception as exc:
+        app.logger.exception("Folder listing failed")
         return jsonify({"error": str(exc)}), 500
 
 
 @app.post("/api/folders")
 def create_folder():
     try:
-        name = (request.json or {}).get("name", "").strip()
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name", "")).strip()
         if not name or len(name) > 100:
-            return jsonify({"error": "Folder name must be 1–100 characters."}), 400
+            return jsonify({"error": "Folder name must be between 1 and 100 characters."}), 400
         folder_id = uuid.uuid4().hex
-        now = datetime.now(timezone.utc).isoformat()
-        meta = {"id": folder_id, "name": name, "created_at": now,
-                "updated_at": now, "pages": []}
+        meta = {
+            "id": folder_id,
+            "name": name,
+            "created_at": utc_now(),
+            "updated_at": utc_now(),
+            "pages": [],
+        }
         save_meta(meta)
-        return jsonify({"folder": meta})
+        return jsonify({"folder": meta}), 201
     except Exception as exc:
+        app.logger.exception("Folder creation failed")
         return jsonify({"error": str(exc)}), 500
 
 
@@ -276,11 +388,11 @@ def create_folder():
 def rename_folder(folder_id):
     try:
         meta = read_meta(folder_id)
-        name = (request.json or {}).get("name", "").strip()
+        data = request.get_json(silent=True) or {}
+        name = str(data.get("name", "")).strip()
         if not name or len(name) > 100:
-            return jsonify({"error": "Invalid folder name."}), 400
+            return jsonify({"error": "Folder name must be between 1 and 100 characters."}), 400
         meta["name"] = name
-        meta["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_meta(meta)
         return jsonify({"folder": meta})
     except Exception as exc:
@@ -292,29 +404,40 @@ def add_page(folder_id):
     try:
         meta = read_meta(folder_id)
         upload = request.files.get("image")
-        if not upload:
-            return jsonify({"error": "Choose or capture an image first."}), 400
-        raw_input = upload.read()
-        if not raw_input:
-            return jsonify({"error": "Empty image."}), 400
-        source = Image.open(io.BytesIO(raw_input))
-        processed = enhance_document(source)
-        buffer = io.BytesIO()
-        processed.save(buffer, format="JPEG", quality=91, optimize=True)
-        image_bytes = buffer.getvalue()
+        if upload is None or not upload.filename:
+            return jsonify({"error": "Select or capture an image/PDF first."}), 400
+        raw = upload.read()
+        if not raw:
+            return jsonify({"error": "Uploaded file is empty."}), 400
 
-        ocr_items = run_ocr(processed)
-        page_id = uuid.uuid4().hex
-        image_path = f"{folder_path(folder_id)}/pages/{page_id}.jpg"
-        gh_put_file(image_path, image_bytes, f"Add scanned page to {meta['name']}")
-        page = {"id": page_id, "order": len(meta["pages"]), "ocr": ocr_items,
-                "ocr_text": "\n".join(x["text"] for x in ocr_items),
-                "created_at": datetime.now(timezone.utc).isoformat()}
-        meta["pages"].append(page)
-        meta["updated_at"] = datetime.now(timezone.utc).isoformat()
-        save_meta(meta)
-        return jsonify({"page": page, "count": len(meta["pages"])})
+        pages_added = []
+        is_pdf = (
+            upload.mimetype == "application/pdf"
+            or upload.filename.lower().endswith(".pdf")
+            or raw[:5] == b"%PDF-"
+        )
+
+        if is_pdf:
+            source_pdf = fitz.open(stream=raw, filetype="pdf")
+            if source_pdf.page_count > 100:
+                source_pdf.close()
+                return jsonify({"error": "A single PDF import is limited to 100 pages. Split it and upload in parts."}), 400
+            for source_page in source_pdf:
+                pix = source_page.get_pixmap(matrix=fitz.Matrix(1.8, 1.8), alpha=False)
+                image = Image.open(io.BytesIO(pix.tobytes("png"))).convert("RGB")
+                pages_added.append(save_scanned_page(folder_id, meta, image))
+            source_pdf.close()
+        else:
+            try:
+                image = Image.open(io.BytesIO(raw))
+                image.load()
+            except Exception:
+                return jsonify({"error": "Unsupported image. Upload JPG, PNG, WEBP or a PDF."}), 400
+            pages_added.append(save_scanned_page(folder_id, meta, image))
+
+        return jsonify({"pages": pages_added, "count": len(meta["pages"])}), 201
     except Exception as exc:
+        app.logger.exception("Scan/OCR failed")
         return jsonify({"error": str(exc)}), 500
 
 
@@ -322,7 +445,7 @@ def add_page(folder_id):
 def page_image(folder_id, page_id):
     try:
         _, _, raw = load_page(folder_id, page_id)
-        return send_file(io.BytesIO(raw), mimetype="image/jpeg")
+        return send_file(io.BytesIO(raw), mimetype="image/jpeg", max_age=0)
     except Exception as exc:
         return jsonify({"error": str(exc)}), 404
 
@@ -331,14 +454,14 @@ def page_image(folder_id, page_id):
 def reorder_pages(folder_id):
     try:
         meta = read_meta(folder_id)
-        ids = (request.json or {}).get("page_ids", [])
-        existing = {p["id"]: p for p in meta["pages"]}
-        if len(ids) != len(existing) or set(ids) != set(existing):
-            return jsonify({"error": "Page order does not match folder pages."}), 400
-        meta["pages"] = [existing[pid] for pid in ids]
+        data = request.get_json(silent=True) or {}
+        ids = data.get("page_ids", [])
+        existing = {page["id"]: page for page in meta["pages"]}
+        if not isinstance(ids, list) or len(ids) != len(existing) or set(ids) != set(existing):
+            return jsonify({"error": "Page order does not match the pages in this folder."}), 400
+        meta["pages"] = [existing[page_id] for page_id in ids]
         for index, page in enumerate(meta["pages"]):
             page["order"] = index
-        meta["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_meta(meta)
         return jsonify({"folder": meta})
     except Exception as exc:
@@ -349,14 +472,15 @@ def reorder_pages(folder_id):
 def delete_page(folder_id, page_id):
     try:
         meta = read_meta(folder_id)
-        if not any(p["id"] == page_id for p in meta["pages"]):
+        if not any(page["id"] == page_id for page in meta["pages"]):
             return jsonify({"error": "Page not found."}), 404
-        gh_delete_file(f"{folder_path(folder_id)}/pages/{page_id}.jpg",
-                       f"Delete scanned page from {meta['name']}")
-        meta["pages"] = [p for p in meta["pages"] if p["id"] != page_id]
+        gh_delete_file(
+            f"{folder_path(folder_id)}/pages/{page_id}.jpg",
+            f"Delete scanned page from {meta['name']}",
+        )
+        meta["pages"] = [page for page in meta["pages"] if page["id"] != page_id]
         for index, page in enumerate(meta["pages"]):
             page["order"] = index
-        meta["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_meta(meta)
         return jsonify({"folder": meta})
     except Exception as exc:
@@ -367,13 +491,12 @@ def delete_page(folder_id, page_id):
 def edit_ocr(folder_id, page_id):
     try:
         meta = read_meta(folder_id)
-        page = next((p for p in meta["pages"] if p["id"] == page_id), None)
-        if not page:
+        page = next((item for item in meta["pages"] if item["id"] == page_id), None)
+        if page is None:
             return jsonify({"error": "Page not found."}), 404
-        page["ocr_text"] = (request.json or {}).get("ocr_text", "")
-        # Keep a text override for the searchable PDF; OCR boxes remain available for reference.
+        data = request.get_json(silent=True) or {}
+        page["ocr_text"] = str(data.get("ocr_text", ""))[:20000]
         page["text_override"] = True
-        meta["updated_at"] = datetime.now(timezone.utc).isoformat()
         save_meta(meta)
         return jsonify({"ok": True})
     except Exception as exc:
@@ -385,112 +508,299 @@ def export_pdf(folder_id):
     try:
         meta = read_meta(folder_id)
         if not meta["pages"]:
-            return jsonify({"error": "This folder has no pages yet."}), 400
-        doc = fitz.open()
-        for p in meta["pages"]:
-            raw, _ = gh_get_file(f"{folder_path(folder_id)}/pages/{p['id']}.jpg")
+            return jsonify({"error": "This folder has no scanned pages yet."}), 400
+
+        output = fitz.open()
+        for page_meta in meta["pages"]:
+            raw, _ = gh_get_file(
+                f"{folder_path(folder_id)}/pages/{page_meta['id']}.jpg"
+            )
             if raw is None:
                 continue
-            img = Image.open(io.BytesIO(raw)).convert("RGB")
-            w, h = img.size
-            page = doc.new_page(width=w, height=h)
-            page.insert_image(fitz.Rect(0, 0, w, h), stream=raw)
-            if p.get("text_override"):
-                text_value = p.get("ocr_text", "")
-                # Add edited text as selectable text at the bottom of the page.
-                if text_value.strip():
-                    page.insert_textbox(fitz.Rect(18, h - 90, w - 18, h - 12),
-                                        text_value[:5000], fontsize=8,
-                                        fontname="helv", color=(0, 0, 0), overlay=True)
-            else:
-                for item in p.get("ocr", []):
-                    pts = item.get("box", [])
-                    if not pts:
-                        continue
-                    x0, y0 = min(v[0] for v in pts), min(v[1] for v in pts)
-                    x1, y1 = max(v[0] for v in pts), max(v[1] for v in pts)
+            with Image.open(io.BytesIO(raw)) as image:
+                width, height = image.size
+            page = output.new_page(width=width, height=height)
+            page.insert_image(fitz.Rect(0, 0, width, height), stream=raw)
+            if page_meta.get("text_override"):
+                text_value = page_meta.get("ocr_text", "").strip()
+                if text_value:
+                    # Add editable OCR text invisibly for searchable PDF where Latin is supported.
                     try:
-                        page.insert_text((x0, min(h - 1, y1 - 1)), item["text"],
-                                         fontsize=max(5, min(22, (y1-y0)*0.78)),
-                                         fontname="helv", render_mode=3)
-                    except Exception:
+                        text_value.encode("cp1252")
+                        page.insert_textbox(
+                            fitz.Rect(12, height - 100, width - 12, height - 10),
+                            text_value[:4000],
+                            fontsize=7,
+                            fontname="helv",
+                            render_mode=3,
+                        )
+                    except (UnicodeEncodeError, Exception):
                         pass
-        pdf_bytes = doc.tobytes(deflate=True, garbage=4)
-        doc.close()
-        filename = re.sub(r"[^A-Za-z0-9._-]+", "_", meta["name"]).strip("_") or "scanned_document"
-        return send_file(io.BytesIO(pdf_bytes), mimetype="application/pdf",
-                         as_attachment=True, download_name=f"{filename}.pdf")
+            else:
+                add_ocr_layer(page, page_meta, width, height)
+
+        pdf_bytes = output.tobytes(
+            garbage=4,
+            deflate=True,
+            deflate_images=True,
+            deflate_fonts=True,
+            clean=True,
+        )
+        output.close()
+
+        requested_name = request.args.get("name", "").strip()
+        base_name = requested_name or meta["name"]
+        safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", base_name).strip("._-")
+        safe_name = (safe_name or "scanned_document")[:100]
+        return send_file(
+            io.BytesIO(pdf_bytes),
+            mimetype="application/pdf",
+            as_attachment=True,
+            download_name=f"{safe_name}.pdf",
+        )
     except Exception as exc:
+        app.logger.exception("PDF export failed")
         return jsonify({"error": str(exc)}), 500
 
 
 PAGE = r"""
-<!doctype html><html lang="en"><head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-<title>ScanDesk — Document Scanner</title>
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#17243a">
+<title>ScanDesk - Document Scanner</title>
 <style>
-:root{font-family:Inter,system-ui,Arial;color:#172033;background:#f3f5f9}
-*{box-sizing:border-box}body{margin:0}header{background:#172033;color:white;padding:17px 18px}
-header h1{font-size:20px;margin:0}header p{font-size:12px;color:#c9d1df;margin:4px 0 0}
-main{max-width:900px;margin:auto;padding:14px}.panel{background:white;border-radius:16px;padding:15px;margin:12px 0;box-shadow:0 3px 15px #1720330c}
-.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}button,.btn{border:0;border-radius:10px;padding:11px 14px;background:#2457d6;color:white;font-weight:650;font-size:14px;cursor:pointer}
-button.secondary{background:#e9eefb;color:#24458e}button.danger{background:#ffe9e9;color:#a52828}button:disabled{opacity:.5}
-input,select,textarea{font:inherit;border:1px solid #d8deea;border-radius:10px;padding:11px;min-width:0}input{flex:1}
-h2{font-size:16px;margin:0 0 12px}.muted{color:#69758a;font-size:12px}.folder{padding:11px;border:1px solid #e5e9f1;border-radius:12px;margin:8px 0;display:flex;justify-content:space-between;gap:8px;align-items:center}
-.folder.active{border-color:#4778ef;background:#f5f8ff}.folder strong{display:block}.folder small{color:#69758a}
-#camera{width:100%;max-height:55vh;object-fit:contain;background:#111;border-radius:12px;display:none}
-#preview{width:100%;max-height:45vh;object-fit:contain;border-radius:10px}
-.page{display:flex;gap:10px;align-items:center;padding:8px;border:1px solid #e8ebf1;border-radius:10px;margin:7px 0}
-.page img{width:54px;height:68px;object-fit:cover;border-radius:5px;background:#eee}.page .info{flex:1;min-width:0}.page .info strong{font-size:13px}.page .info small{display:block;color:#69758a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-#status{font-size:13px;margin:8px 0;color:#2457d6;min-height:18px}.hidden{display:none!important}
-@media(min-width:700px){.columns{display:grid;grid-template-columns:1fr 1fr;gap:12px}}
-</style></head><body>
-<header><h1>ScanDesk</h1><p>Camera scanner · OCR · organised folders · searchable PDF</p></header>
+:root{font-family:Inter,system-ui,-apple-system,Segoe UI,Arial,sans-serif;color:#172033;background:#f2f5fa}
+*{box-sizing:border-box}body{margin:0}header{background:#17243a;color:#fff;padding:17px max(16px,calc((100% - 980px)/2))}
+header h1{font-size:21px;margin:0}header p{margin:4px 0 0;color:#c5d0e2;font-size:12px}
+main{max-width:980px;margin:auto;padding:14px}.grid{display:grid;grid-template-columns:1fr;gap:12px}
+.panel{background:#fff;border:1px solid #e6eaf1;border-radius:15px;padding:15px;box-shadow:0 4px 16px #18243a08}
+h2{font-size:16px;margin:0 0 12px}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+button,.btn{border:0;border-radius:10px;padding:11px 14px;background:#285bd5;color:#fff;font-weight:650;font-size:14px;cursor:pointer}
+button.secondary{background:#eaf0ff;color:#24458e}button.danger{background:#ffeded;color:#a12b2b}
+button:disabled{opacity:.45;cursor:not-allowed}input,textarea{font:inherit;border:1px solid #d8deea;border-radius:10px;padding:11px;min-width:0}
+input[type=text]{flex:1;width:100%}input[type=file]{width:100%;margin-top:8px}
+.muted{color:#6d788b;font-size:12px;line-height:1.5}.folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid #e7ebf2;border-radius:11px;padding:10px;margin-top:8px}
+.folder.active{border-color:#6c91ed;background:#f5f8ff}.folder-name{font-weight:700;overflow-wrap:anywhere}.folder-count{font-size:11px;color:#6d788b}
+#camera{display:none;width:100%;max-height:55vh;object-fit:contain;background:#111;border-radius:12px;margin-top:10px}
+#status{min-height:20px;margin-top:9px;color:#285bd5;font-size:13px;overflow-wrap:anywhere}
+.page{display:flex;align-items:center;gap:9px;padding:8px;border:1px solid #e7ebf2;border-radius:11px;margin-top:8px}
+.page img{width:52px;height:68px;object-fit:cover;border-radius:6px;background:#eee}.page-info{flex:1;min-width:0}.page-info strong{display:block;font-size:13px}.page-info small{display:block;color:#6d788b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
+.page button{padding:8px 10px}.section-head{display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap}
+textarea{width:100%;min-height:120px;margin-top:8px}.empty{padding:12px 0;color:#778195;font-size:13px}
+@media(min-width:760px){.grid{grid-template-columns:1fr 1fr}}
+</style>
+</head>
+<body>
+<header><h1>ScanDesk</h1><p>Mobile document scanner · OCR · Folders · Searchable PDF</p></header>
 <main>
-<div class="columns">
-<section class="panel"><h2>1. Your folders</h2>
-<div class="row"><input id="newFolder" placeholder="New folder name"><button onclick="createFolder()">＋ Create</button></div>
-<div id="folders" class="muted" style="margin-top:10px">Loading folders…</div></section>
-<section class="panel"><h2>2. Scan pages</h2>
-<div id="selected" class="muted">Choose a folder first.</div>
-<div class="row" style="margin:12px 0"><button onclick="startCamera('environment')">📷 Back camera</button><button class="secondary" onclick="startCamera('user')">🤳 Front camera</button></div>
-<video id="camera" autoplay playsinline></video>
-<div class="row" style="margin:8px 0"><button id="capture" onclick="capture()" disabled>Capture & OCR</button><button class="secondary" onclick="stopCamera()">Stop camera</button></div>
-<div class="muted">Or choose an existing photo / image file:</div>
-<input type="file" id="file" accept="image/*" capture="environment" style="width:100%;margin-top:8px">
-<div class="row" style="margin-top:8px"><button class="secondary" onclick="uploadFile()">Scan selected image</button></div>
-<div id="status"></div></section></div>
-<section class="panel"><div class="row" style="justify-content:space-between"><h2 style="margin:0">3. Folder pages</h2><button onclick="exportPdf()">Export searchable PDF ↓</button></div>
-<div class="muted" style="margin:8px 0">Use ↑ / ↓ to arrange pages before export. New scans are added to the selected folder.</div>
-<div id="pages" class="muted">Select a folder to view pages.</div>
+<div class="grid">
+<section class="panel">
+<h2>1. Folders</h2>
+<div class="row"><input id="folderName" type="text" maxlength="100" placeholder="Enter new folder name"><button id="createBtn">＋ Create folder</button></div>
+<div id="folders" class="empty">Loading folders…</div>
+</section>
+
+<section class="panel">
+<h2>2. Scan or import pages</h2>
+<div id="selectedFolder" class="muted">Select or create a folder first.</div>
+<div class="row" style="margin-top:12px">
+<button id="backCamera">📷 Back camera</button>
+<button class="secondary" id="frontCamera">🤳 Front camera</button>
+<button class="secondary" id="stopCamera">Stop</button>
+</div>
+<video id="camera" autoplay playsinline muted></video>
+<div class="row" style="margin-top:9px"><button id="captureBtn" disabled>Capture & OCR</button></div>
+<div class="muted" style="margin-top:13px">Or import a photo or an existing PDF (multi-page PDFs are supported):</div>
+<input id="uploadFile" type="file" accept="image/*,application/pdf">
+<div class="row" style="margin-top:8px"><button class="secondary" id="uploadBtn">Scan / import selected file</button></div>
+<div id="status" role="status"></div>
+</section>
+</div>
+
+<section class="panel" style="margin-top:12px">
+<div class="section-head"><h2 style="margin:0">3. Pages in selected folder</h2><button id="exportBtn">Export PDF ↓</button></div>
+<p class="muted">Use arrows to reorder pages. OCR text can be reviewed and edited before export.</p>
+<div id="pages" class="empty">Select a folder to view pages.</div>
 </section>
 </main>
 <script>
-let folders=[], current=null, stream=null;
-const $=id=>document.getElementById(id);
-function status(s){$('status').textContent=s}
-async function api(url,opts={}){let r=await fetch(url,opts);let d=await r.json();if(!r.ok)throw Error(d.error||'Request failed');return d}
-async function refresh(){try{let d=await api('/api/folders');folders=d.folders;renderFolders();if(current){let f=folders.find(x=>x.id===current);if(f)renderPages(f);else{current=null;$('pages').textContent='Select a folder.'}}}catch(e){$('folders').textContent=e.message}}
-function renderFolders(){$('folders').innerHTML='';if(!folders.length){$('folders').textContent='No folders yet. Create your first folder.';return}
-folders.forEach(f=>{let el=document.createElement('div');el.className='folder'+(f.id===current?' active':'');let left=document.createElement('div');left.innerHTML='<strong></strong><small></small>';left.querySelector('strong').textContent=f.name;left.querySelector('small').textContent=f.pages.length+' page(s)';let right=document.createElement('div');right.className='row';let open=document.createElement('button');open.textContent='Open';open.onclick=()=>selectFolder(f.id);let ren=document.createElement('button');ren.textContent='Rename';ren.className='secondary';ren.onclick=()=>renameFolder(f.id,f.name);right.append(open,ren);el.append(left,right);$('folders').append(el)})}
-async function createFolder(){let name=$('newFolder').value.trim();if(!name)return alert('Enter a folder name.');try{let d=await api('/api/folders',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name})});$('newFolder').value='';await refresh();selectFolder(d.folder.id)}catch(e){alert(e.message)}}
-async function renameFolder(id,old){let name=prompt('New folder name:',old);if(!name||!name.trim())return;try{await api('/api/folders/'+id,{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name.trim()})});await refresh()}catch(e){alert(e.message)}}
-function selectFolder(id){current=id;let f=folders.find(x=>x.id===id);$('selected').textContent='Saving scans into: '+f.name;renderFolders();renderPages(f)}
-function renderPages(f){$('pages').innerHTML='';if(!f.pages.length){$('pages').textContent='No pages yet. Start scanning above.';return}
-f.pages.forEach((p,i)=>{let el=document.createElement('div');el.className='page';let img=document.createElement('img');img.src='/api/folders/'+f.id+'/pages/'+p.id+'/image';let info=document.createElement('div');info.className='info';let title=document.createElement('strong');title.textContent='Page '+(i+1);let small=document.createElement('small');small.textContent=(p.ocr_text||'No text detected').slice(0,110);info.append(title,small);let up=document.createElement('button');up.textContent='↑';up.className='secondary';up.disabled=i===0;up.onclick=()=>movePage(i,-1);let down=document.createElement('button');down.textContent='↓';down.className='secondary';down.disabled=i===f.pages.length-1;down.onclick=()=>movePage(i,1);let del=document.createElement('button');del.textContent='✕';del.className='danger';del.onclick=()=>removePage(p.id);el.append(img,info,up,down,del);$('pages').append(el)})}
-async function movePage(i,delta){let f=folders.find(x=>x.id===current),ids=f.pages.map(p=>p.id);let j=i+delta;[ids[i],ids[j]]=[ids[j],ids[i]];try{await api('/api/folders/'+current+'/pages/order',{method:'PATCH',headers:{'Content-Type':'application/json'},body:JSON.stringify({page_ids:ids})});await refresh()}catch(e){alert(e.message)}}
-async function removePage(id){if(!confirm('Delete this scanned page?'))return;try{await api('/api/folders/'+current+'/pages/'+id,{method:'DELETE'});await refresh()}catch(e){alert(e.message)}}
-async function startCamera(facing){if(!current)return alert('Create or select a folder first.');try{stopCamera();stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1440}},audio:false});$('camera').srcObject=stream;$('camera').style.display='block';$('capture').disabled=false}catch(e){alert('Camera could not start. Allow camera permission and open this site over HTTPS. '+e.message)}}
-function stopCamera(){if(stream){stream.getTracks().forEach(t=>t.stop());stream=null}$('camera').style.display='none';$('capture').disabled=true}
-async function sendImage(blob,name){if(!current)return alert('Select a folder first.');status('Enhancing page and running local OCR…');let fd=new FormData();fd.append('image',blob,name||'scan.jpg');try{await api('/api/folders/'+current+'/pages',{method:'POST',body:fd});status('Page saved to GitHub and OCR completed.');$('file').value='';await refresh()}catch(e){status('Error: '+e.message)}}
-function capture(){let v=$('camera'),c=document.createElement('canvas');c.width=v.videoWidth;c.height=v.videoHeight;c.getContext('2d').drawImage(v,0,0);c.toBlob(b=>sendImage(b,'camera-scan.jpg'),'image/jpeg',.94)}
-function uploadFile(){let f=$('file').files[0];if(!f)return alert('Choose an image first.');sendImage(f,f.name)}
-async function exportPdf(){if(!current)return alert('Select a folder first.');status('Building PDF…');try{let r=await fetch('/api/folders/'+current+'/export');if(!r.ok){let d=await r.json();throw Error(d.error)}let blob=await r.blob(),url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download='scanned-document.pdf';a.click();URL.revokeObjectURL(url);status('PDF exported.')}catch(e){status('Export error: '+e.message)}}
-refresh();
-</script></body></html>
+const $ = id => document.getElementById(id);
+let folders = [], currentFolderId = null, cameraStream = null;
+
+function showStatus(message){ $('status').textContent = message; }
+async function api(url, options={}){
+  const response = await fetch(url, options);
+  const data = await response.json().catch(()=>({error:'Server returned an invalid response.'}));
+  if(!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
+  return data;
+}
+function jsonOptions(method, body){
+  return {method, headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)};
+}
+function selectedFolder(){
+  return folders.find(folder => folder.id === currentFolderId) || null;
+}
+async function refreshFolders(){
+  try{
+    const data = await api('/api/folders');
+    folders = data.folders || [];
+    renderFolders();
+    const active = selectedFolder();
+    if(active){ renderPages(active); $('selectedFolder').textContent = 'Saving into: ' + active.name; }
+    else if(!currentFolderId){ $('pages').textContent = 'Select a folder to view pages.'; }
+    else { currentFolderId = null; $('selectedFolder').textContent = 'Select or create a folder first.'; $('pages').textContent = 'Select a folder to view pages.'; }
+  }catch(error){
+    $('folders').textContent = 'Could not load folders: ' + error.message;
+    showStatus(error.message);
+  }
+}
+function renderFolders(){
+  const host = $('folders'); host.replaceChildren();
+  if(!folders.length){ host.textContent = 'No folders yet. Create your first folder.'; host.className='empty'; return; }
+  host.className='';
+  folders.forEach(folder=>{
+    const row=document.createElement('div'); row.className='folder'+(folder.id===currentFolderId?' active':'');
+    const info=document.createElement('div');
+    const name=document.createElement('div'); name.className='folder-name'; name.textContent=folder.name;
+    const count=document.createElement('div'); count.className='folder-count'; count.textContent=(folder.pages||[]).length+' page(s)';
+    info.append(name,count);
+    const actions=document.createElement('div'); actions.className='row';
+    const open=document.createElement('button'); open.textContent='Open'; open.onclick=()=>selectFolder(folder.id);
+    const rename=document.createElement('button'); rename.className='secondary'; rename.textContent='Rename';
+    rename.onclick=()=>renameFolder(folder.id,folder.name);
+    actions.append(open,rename); row.append(info,actions); host.append(row);
+  });
+}
+async function createFolder(){
+  const name=$('folderName').value.trim();
+  if(!name){alert('Enter a folder name.');return;}
+  $('createBtn').disabled=true; showStatus('Creating folder…');
+  try{
+    const data=await api('/api/folders',jsonOptions('POST',{name}));
+    $('folderName').value=''; await refreshFolders(); selectFolder(data.folder.id); showStatus('Folder created and saved.');
+  }catch(error){showStatus('Folder error: '+error.message);alert(error.message);}
+  finally{$('createBtn').disabled=false;}
+}
+async function renameFolder(id,oldName){
+  const name=prompt('Enter the new folder name:',oldName);
+  if(name===null || !name.trim())return;
+  try{await api('/api/folders/'+id,jsonOptions('PATCH',{name:name.trim()}));await refreshFolders();showStatus('Folder renamed.');}
+  catch(error){alert(error.message);}
+}
+function selectFolder(id){
+  currentFolderId=id; const folder=selectedFolder();
+  renderFolders();
+  if(folder){$('selectedFolder').textContent='Saving into: '+folder.name;renderPages(folder);}
+}
+function renderPages(folder){
+  const host=$('pages');host.replaceChildren();
+  const pages=folder.pages||[];
+  if(!pages.length){host.textContent='No pages in this folder yet. Scan a page or import a PDF above.';host.className='empty';return;}
+  host.className='';
+  pages.forEach((page,index)=>{
+    const row=document.createElement('div');row.className='page';
+    const image=document.createElement('img');image.loading='lazy';image.alt='Scanned page '+(index+1);
+    image.src=`/api/folders/${folder.id}/pages/${page.id}/image`;
+    const info=document.createElement('div');info.className='page-info';
+    const title=document.createElement('strong');title.textContent='Page '+(index+1);
+    const preview=document.createElement('small');preview.textContent=(page.ocr_text||'No text detected').slice(0,120);
+    info.append(title,preview);
+    const up=document.createElement('button');up.className='secondary';up.textContent='↑';up.title='Move page up';up.disabled=index===0;up.onclick=()=>movePage(index,-1);
+    const down=document.createElement('button');down.className='secondary';down.textContent='↓';down.title='Move page down';down.disabled=index===pages.length-1;down.onclick=()=>movePage(index,1);
+    const edit=document.createElement('button');edit.className='secondary';edit.textContent='OCR';edit.title='Review OCR text';edit.onclick=()=>editOcr(page);
+    const del=document.createElement('button');del.className='danger';del.textContent='✕';del.title='Delete page';del.onclick=()=>deletePage(page.id);
+    row.append(image,info,up,down,edit,del);host.append(row);
+  });
+}
+async function movePage(index,delta){
+  const folder=selectedFolder();if(!folder)return;
+  const ids=folder.pages.map(page=>page.id);const target=index+delta;
+  [ids[index],ids[target]]=[ids[target],ids[index]];
+  try{await api(`/api/folders/${currentFolderId}/pages/order`,jsonOptions('PATCH',{page_ids:ids}));await refreshFolders();}
+  catch(error){alert(error.message);}
+}
+async function deletePage(pageId){
+  if(!confirm('Delete this page permanently from the folder?'))return;
+  try{await api(`/api/folders/${currentFolderId}/pages/${pageId}`,{method:'DELETE'});await refreshFolders();showStatus('Page deleted.');}
+  catch(error){alert(error.message);}
+}
+async function editOcr(page){
+  const text=prompt('Review or correct OCR text for this page:',page.ocr_text||'');
+  if(text===null)return;
+  try{
+    await api(`/api/folders/${currentFolderId}/pages/${page.id}`,jsonOptions('PATCH',{ocr_text:text}));
+    await refreshFolders();showStatus('OCR text saved.');
+  }catch(error){alert(error.message);}
+}
+async function startCamera(facing){
+  if(!currentFolderId){alert('Create or select a folder first.');return;}
+  stopCamera();
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
+    alert('Camera is unavailable. Open this website using HTTPS in a supported mobile browser.');return;
+  }
+  try{
+    cameraStream=await navigator.mediaDevices.getUserMedia({
+      audio:false,
+      video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1440}}
+    });
+    $('camera').srcObject=cameraStream;$('camera').style.display='block';
+    $('captureBtn').disabled=false;showStatus('Camera ready. Place the page inside the frame and capture.');
+  }catch(error){showStatus('Camera error: '+error.message);alert('Camera could not start. Check browser camera permission and HTTPS. '+error.message);}
+}
+function stopCamera(){
+  if(cameraStream){cameraStream.getTracks().forEach(track=>track.stop());cameraStream=null;}
+  $('camera').srcObject=null;$('camera').style.display='none';$('captureBtn').disabled=true;
+}
+async function sendFile(file,name){
+  if(!currentFolderId){alert('Select a folder first.');return;}
+  const form=new FormData();form.append('image',file,name||'scan');
+  showStatus('Uploading, enhancing image and running local OCR. Please wait…');
+  $('uploadBtn').disabled=true;$('captureBtn').disabled=true;
+  try{
+    const data=await api(`/api/folders/${currentFolderId}/pages`,{method:'POST',body:form});
+    await refreshFolders();
+    showStatus(`${data.pages.length} page(s) scanned, OCR processed and saved to GitHub.`);
+  }catch(error){showStatus('Scan failed: '+error.message);alert(error.message);}
+  finally{$('uploadBtn').disabled=false;$('captureBtn').disabled=!cameraStream;}
+}
+function capturePhoto(){
+  const video=$('camera');
+  if(!video.videoWidth){alert('Camera is not ready yet.');return;}
+  const canvas=document.createElement('canvas');canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+  canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
+  canvas.toBlob(blob=>{if(blob)sendFile(new File([blob],'camera-scan.jpg',{type:'image/jpeg'}),'camera-scan.jpg');},'image/jpeg',0.94);
+}
+async function exportPdf(){
+  if(!currentFolderId){alert('Select a folder first.');return;}
+  const folder=selectedFolder();if(!folder || !folder.pages.length){alert('This folder has no pages.');return;}
+  const name=prompt('PDF file name:',folder.name);if(name===null)return;
+  showStatus('Preparing PDF…');
+  try{
+    const response=await fetch(`/api/folders/${currentFolderId}/export?name=${encodeURIComponent(name)}`);
+    if(!response.ok){const data=await response.json().catch(()=>({}));throw new Error(data.error||'PDF export failed.');}
+    const blob=await response.blob();const url=URL.createObjectURL(blob);
+    const link=document.createElement('a');link.href=url;link.download=(name.trim()||'scanned_document')+'.pdf';
+    document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1500);
+    showStatus('PDF exported and downloaded.');
+  }catch(error){showStatus('PDF export error: '+error.message);alert(error.message);}
+}
+$('createBtn').addEventListener('click',createFolder);
+$('backCamera').addEventListener('click',()=>startCamera('environment'));
+$('frontCamera').addEventListener('click',()=>startCamera('user'));
+$('stopCamera').addEventListener('click',stopCamera);
+$('captureBtn').addEventListener('click',capturePhoto);
+$('uploadBtn').addEventListener('click',()=>{const file=$('uploadFile').files[0];if(!file){alert('Choose an image or PDF first.');return;}sendFile(file,file.name);});
+$('exportBtn').addEventListener('click',exportPdf);
+$('folderName').addEventListener('keydown',event=>{if(event.key==='Enter')createFolder();});
+refreshFolders();
+</script>
+</body></html>
 """
 
+
 if __name__ == "__main__":
-    # Render supplies PORT. Flask's built-in server is suitable for this small app;
-    # set a production WSGI server only if you later choose to add one.
-    app.run(host="0.0.0.0", port=int(os.getenv("PORT", "5000")), debug=False)
+    port = int(os.getenv("PORT", "5000"))
+    app.run(host="0.0.0.0", port=port, debug=False)
