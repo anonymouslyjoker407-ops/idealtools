@@ -184,20 +184,39 @@ def get_ocr_engine():
 
 
 def run_ocr(image):
+    """Run local OCR on several prepared variants and keep the strongest pass."""
     engine = get_ocr_engine()
-    result = engine(np.asarray(image.convert("RGB")))
-    rows = result[0] if isinstance(result, tuple) else result
-    output = []
-    for row in rows or []:
+    rgb = np.asarray(image.convert("RGB"))
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
+    upscaled = cv2.resize(clahe, None, fx=1.35, fy=1.35, interpolation=cv2.INTER_CUBIC)
+    blur = cv2.GaussianBlur(upscaled, (0, 0), 1.0)
+    sharp = cv2.addWeighted(upscaled, 1.55, blur, -0.55, 0)
+    variants = [(rgb, False), (cv2.cvtColor(clahe, cv2.COLOR_GRAY2RGB), False),
+                (cv2.cvtColor(sharp, cv2.COLOR_GRAY2RGB), True)]
+    best_rows, best_rank = [], -1.0
+    for candidate, scaled in variants:
         try:
-            box, text_value, score = row[0], str(row[1]).strip(), float(row[2])
-            if not text_value:
-                continue
-            points = [[float(point[0]), float(point[1])] for point in box]
-            output.append({"box": points, "text": text_value, "score": score})
-        except (TypeError, ValueError, IndexError):
-            continue
-    return output
+            result = engine(candidate)
+            rows = result[0] if isinstance(result, tuple) else result
+            output = []
+            for row in rows or []:
+                try:
+                    box, text_value, score = row[0], str(row[1]).strip(), float(row[2])
+                    if not text_value:
+                        continue
+                    points = [[float(pt[0]) / (1.35 if scaled else 1),
+                               float(pt[1]) / (1.35 if scaled else 1)] for pt in box]
+                    output.append({"box": points, "text": text_value, "score": score})
+                except (TypeError, ValueError, IndexError):
+                    continue
+            confidence = sum(x["score"] for x in output) / len(output) if output else 0
+            rank = confidence + min(len(output), 80) * 0.0005
+            if rank > best_rank:
+                best_rows, best_rank = output, rank
+        except Exception:
+            app.logger.exception("OCR preprocessing pass failed")
+    return best_rows
 
 
 def enhance_document(source):
@@ -584,7 +603,15 @@ button:disabled{opacity:.45;cursor:not-allowed}input,textarea{font:inherit;borde
 input[type=text]{flex:1;width:100%}input[type=file]{width:100%;margin-top:8px}
 .muted{color:#6d788b;font-size:12px;line-height:1.5}.folder{display:flex;align-items:center;justify-content:space-between;gap:8px;border:1px solid #e7ebf2;border-radius:11px;padding:10px;margin-top:8px}
 .folder.active{border-color:#6c91ed;background:#f5f8ff}.folder-name{font-weight:700;overflow-wrap:anywhere}.folder-count{font-size:11px;color:#6d788b}
-#camera{display:none;width:100%;max-height:55vh;object-fit:contain;background:#111;border-radius:12px;margin-top:10px}
+#camera{display:none;width:100%;max-height:62vh;object-fit:contain;background:#111;border-radius:12px}
+.modal{display:none;position:fixed;inset:0;z-index:1000;background:#07101fee;padding:12px;align-items:center;justify-content:center}
+.modal.open{display:flex}.camera-sheet{width:min(100%,760px);max-height:96dvh;overflow:auto;background:#fff;border-radius:18px;padding:12px;box-shadow:0 20px 70px #0008}
+.camera-top{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px}
+.camera-stage{position:relative;background:#101010;border-radius:12px;overflow:hidden;min-height:180px;display:flex;align-items:center;justify-content:center}
+#capturedPreview{display:none;max-width:100%;max-height:62dvh;object-fit:contain;touch-action:none}
+#cropCanvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;display:none}
+.camera-actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+.camera-actions button{flex:1;min-width:105px}
 #status{min-height:20px;margin-top:9px;color:#285bd5;font-size:13px;overflow-wrap:anywhere}
 .page{display:flex;align-items:center;gap:9px;padding:8px;border:1px solid #e7ebf2;border-radius:11px;margin-top:8px}
 .page img{width:52px;height:68px;object-fit:cover;border-radius:6px;background:#eee}.page-info{flex:1;min-width:0}.page-info strong{display:block;font-size:13px}.page-info small{display:block;color:#6d788b;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px}
@@ -607,12 +634,10 @@ textarea{width:100%;min-height:120px;margin-top:8px}.empty{padding:12px 0;color:
 <h2>2. Scan or import pages</h2>
 <div id="selectedFolder" class="muted">Select or create a folder first.</div>
 <div class="row" style="margin-top:12px">
-<button id="backCamera">📷 Back camera</button>
-<button class="secondary" id="frontCamera">🤳 Front camera</button>
-<button class="secondary" id="stopCamera">Stop</button>
+<button id="backCamera">📷 Open back camera</button>
+<button class="secondary" id="frontCamera">🤳 Open front camera</button>
 </div>
-<video id="camera" autoplay playsinline muted></video>
-<div class="row" style="margin-top:9px"><button id="captureBtn" disabled>Capture & OCR</button></div>
+<div class="muted" style="margin-top:7px">Camera opens in a popup. Capture a page, adjust its crop if needed, then scan with OCR.</div>
 <div class="muted" style="margin-top:13px">Or import a photo or an existing PDF (multi-page PDFs are supported):</div>
 <input id="uploadFile" type="file" accept="image/*,application/pdf">
 <div class="row" style="margin-top:8px"><button class="secondary" id="uploadBtn">Scan / import selected file</button></div>
@@ -626,6 +651,19 @@ textarea{width:100%;min-height:120px;margin-top:8px}.empty{padding:12px 0;color:
 <div id="pages" class="empty">Select a folder to view pages.</div>
 </section>
 </main>
+<div class="modal" id="cameraModal" role="dialog" aria-modal="true" aria-label="Document camera">
+<div class="camera-sheet">
+<div class="camera-top"><strong id="cameraTitle">Document camera</strong><button class="secondary" id="closeCamera">✕ Close</button></div>
+<div class="camera-stage" id="cameraStage">
+<video id="camera" autoplay playsinline muted></video>
+<img id="capturedPreview" alt="Captured page preview">
+<canvas id="cropCanvas"></canvas>
+</div>
+<div class="muted" id="cameraHint">Keep all four page corners visible. Tap Capture when ready.</div>
+<div class="camera-actions" id="liveActions"><button id="captureBtn" disabled>Capture page</button><button class="secondary" id="switchCamera">Switch camera</button></div>
+<div class="camera-actions" id="previewActions" style="display:none"><button class="secondary" id="retakeBtn">Retake</button><button id="usePhotoBtn">Use crop & scan</button></div>
+<div class="muted">Optional crop: drag across the preview to select the area to keep. Without a crop, the full photo is used and automatic page correction runs.</div>
+</div></div>
 <script>
 const $ = id => document.getElementById(id);
 let folders = [], currentFolderId = null, cameraStream = null;
@@ -735,25 +773,81 @@ async function editOcr(page){
     await refreshFolders();showStatus('OCR text saved.');
   }catch(error){alert(error.message);}
 }
+let activeFacing = 'environment', capturedBlob = null, cropRect = null, cropStart = null, cropImage = null;
 async function startCamera(facing){
-  if(!currentFolderId){alert('Create or select a folder first.');return;}
+  if(!currentFolderId){alert('Please create or open a folder first.');return;}
   stopCamera();
-  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){
-    alert('Camera is unavailable. Open this website using HTTPS in a supported mobile browser.');return;
-  }
+  if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia){alert('Camera needs HTTPS and a supported browser such as Chrome.');return;}
+  activeFacing=facing;
+  $('cameraModal').classList.add('open');
+  $('cameraTitle').textContent=facing==='environment'?'Back camera':'Front camera';
+  $('cameraHint').textContent='Allow camera access, keep the full page visible, then tap Capture page.';
+  $('camera').style.display='block';$('capturedPreview').style.display='none';$('cropCanvas').style.display='none';
+  $('liveActions').style.display='flex';$('previewActions').style.display='none';
   try{
-    cameraStream=await navigator.mediaDevices.getUserMedia({
-      audio:false,
-      video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1440}}
+    try{cameraStream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{exact:facing},width:{ideal:1920},height:{ideal:1440}}});}
+    catch(e){cameraStream=await navigator.mediaDevices.getUserMedia({audio:false,video:{facingMode:{ideal:facing},width:{ideal:1920},height:{ideal:1440}}});}
+    const video=$('camera');video.srcObject=cameraStream;
+    await new Promise((resolve,reject)=>{
+      if(video.readyState>=2&&video.videoWidth){resolve();return;}
+      const timer=setTimeout(()=>reject(new Error('Camera did not become ready. Close and reopen it.')),10000);
+      video.onloadedmetadata=()=>{clearTimeout(timer);resolve();};
     });
-    $('camera').srcObject=cameraStream;$('camera').style.display='block';
-    $('captureBtn').disabled=false;showStatus('Camera ready. Place the page inside the frame and capture.');
-  }catch(error){showStatus('Camera error: '+error.message);alert('Camera could not start. Check browser camera permission and HTTPS. '+error.message);}
+    await video.play();$('captureBtn').disabled=false;showStatus('Camera ready.');
+  }catch(error){stopCamera();$('cameraModal').classList.remove('open');showStatus('Camera error: '+error.message);alert('Camera could not start: '+error.message+' Check browser permission and HTTPS.');}
 }
 function stopCamera(){
   if(cameraStream){cameraStream.getTracks().forEach(track=>track.stop());cameraStream=null;}
-  $('camera').srcObject=null;$('camera').style.display='none';$('captureBtn').disabled=true;
+  const video=$('camera');if(video){video.pause();video.srcObject=null;video.style.display='none';}
+  if($('captureBtn'))$('captureBtn').disabled=true;
 }
+function closeCamera(){stopCamera();$('cameraModal').classList.remove('open');capturedBlob=null;cropImage=null;cropRect=null;}
+function capturePhoto(){
+  const video=$('camera');
+  if(!cameraStream||!video.videoWidth||!video.videoHeight){alert('Wait until the live camera picture appears, then capture.');return;}
+  const canvas=document.createElement('canvas');canvas.width=video.videoWidth;canvas.height=video.videoHeight;
+  canvas.getContext('2d',{alpha:false}).drawImage(video,0,0,canvas.width,canvas.height);
+  canvas.toBlob(blob=>{
+    if(!blob){alert('Photo capture failed. Please try again.');return;}
+    capturedBlob=blob;const url=URL.createObjectURL(blob);const preview=$('capturedPreview');
+    preview.onload=()=>{cropImage=preview;cropRect=null;setupCropCanvas();URL.revokeObjectURL(url);};
+    preview.src=url;preview.style.display='block';video.style.display='none';$('cropCanvas').style.display='block';
+    $('liveActions').style.display='none';$('previewActions').style.display='flex';
+    $('cameraHint').textContent='Optional: drag over the page to select a crop, then tap Use crop & scan.';
+    stopCamera();
+  },'image/jpeg',0.96);
+}
+function setupCropCanvas(){
+  const canvas=$('cropCanvas'),stage=$('cameraStage'),img=$('capturedPreview'),r=stage.getBoundingClientRect();
+  canvas.width=Math.max(1,Math.round(r.width*devicePixelRatio));canvas.height=Math.max(1,Math.round(r.height*devicePixelRatio));
+  const scale=Math.min(r.width/img.naturalWidth,r.height/img.naturalHeight),dw=img.naturalWidth*scale,dh=img.naturalHeight*scale;
+  canvas.dataset.ox=(r.width-dw)/2;canvas.dataset.oy=(r.height-dh)/2;canvas.dataset.dw=dw;canvas.dataset.dh=dh;drawCrop();
+}
+function drawCrop(){
+  const canvas=$('cropCanvas'),ctx=canvas.getContext('2d'),dpr=devicePixelRatio;
+  ctx.setTransform(dpr,0,0,dpr,0,0);ctx.clearRect(0,0,canvas.width/dpr,canvas.height/dpr);
+  if(!cropRect)return;
+  const x=Math.min(cropRect.x,cropRect.x+cropRect.w),y=Math.min(cropRect.y,cropRect.y+cropRect.h),w=Math.abs(cropRect.w),h=Math.abs(cropRect.h);
+  ctx.fillStyle='rgba(0,0,0,.42)';ctx.fillRect(0,0,canvas.width/dpr,canvas.height/dpr);
+  ctx.clearRect(x,y,w,h);ctx.strokeStyle='#36a3ff';ctx.lineWidth=3;ctx.strokeRect(x,y,w,h);
+}
+function cropPoint(e){const r=$('cropCanvas').getBoundingClientRect();return{x:Math.max(0,Math.min(r.width,e.clientX-r.left)),y:Math.max(0,Math.min(r.height,e.clientY-r.top))};}
+$('cropCanvas').addEventListener('pointerdown',e=>{cropStart=cropPoint(e);cropRect={x:cropStart.x,y:cropStart.y,w:0,h:0};$('cropCanvas').setPointerCapture(e.pointerId);drawCrop();});
+$('cropCanvas').addEventListener('pointermove',e=>{if(!cropStart)return;const q=cropPoint(e);cropRect={x:cropStart.x,y:cropStart.y,w:q.x-cropStart.x,h:q.y-cropStart.y};drawCrop();});
+$('cropCanvas').addEventListener('pointerup',()=>{cropStart=null;});
+async function useCapturedPhoto(){
+  if(!capturedBlob)return;let output=capturedBlob;
+  if(cropRect&&Math.abs(cropRect.w)>20&&Math.abs(cropRect.h)>20){
+    const c=$('cropCanvas'),ox=+c.dataset.ox,oy=+c.dataset.oy,dw=+c.dataset.dw,dh=+c.dataset.dh;
+    const left=Math.min(cropRect.x,cropRect.x+cropRect.w),top=Math.min(cropRect.y,cropRect.y+cropRect.h);
+    const right=Math.max(cropRect.x,cropRect.x+cropRect.w),bottom=Math.max(cropRect.y,cropRect.y+cropRect.h);
+    const sx=Math.max(0,(left-ox)/dw*cropImage.naturalWidth),sy=Math.max(0,(top-oy)/dh*cropImage.naturalHeight);
+    const sw=Math.min(cropImage.naturalWidth-sx,(right-left)/dw*cropImage.naturalWidth),sh=Math.min(cropImage.naturalHeight-sy,(bottom-top)/dh*cropImage.naturalHeight);
+    if(sw>20&&sh>20){const out=document.createElement('canvas');out.width=Math.round(sw);out.height=Math.round(sh);out.getContext('2d').drawImage(cropImage,sx,sy,sw,sh,0,0,out.width,out.height);output=await new Promise(resolve=>out.toBlob(resolve,'image/jpeg',0.96))||capturedBlob;}
+  }
+  closeCamera();await sendFile(new File([output],'camera-scan.jpg',{type:'image/jpeg'}),'camera-scan.jpg');
+}
+
 async function sendFile(file,name){
   if(!currentFolderId){alert('Select a folder first.');return;}
   const form=new FormData();form.append('image',file,name||'scan');
@@ -764,7 +858,7 @@ async function sendFile(file,name){
     await refreshFolders();
     showStatus(`${data.pages.length} page(s) scanned, OCR processed and saved to GitHub.`);
   }catch(error){showStatus('Scan failed: '+error.message);alert(error.message);}
-  finally{$('uploadBtn').disabled=false;$('captureBtn').disabled=!cameraStream;}
+  finally{$('uploadBtn').disabled=false;}
 }
 function capturePhoto(){
   const video=$('camera');
@@ -790,8 +884,13 @@ async function exportPdf(){
 $('createBtn').addEventListener('click',createFolder);
 $('backCamera').addEventListener('click',()=>startCamera('environment'));
 $('frontCamera').addEventListener('click',()=>startCamera('user'));
-$('stopCamera').addEventListener('click',stopCamera);
+$('closeCamera').addEventListener('click',closeCamera);
 $('captureBtn').addEventListener('click',capturePhoto);
+$('retakeBtn').addEventListener('click',()=>startCamera(activeFacing));
+$('switchCamera').addEventListener('click',()=>startCamera(activeFacing==='environment'?'user':'environment'));
+$('usePhotoBtn').addEventListener('click',useCapturedPhoto);
+$('cameraModal').addEventListener('click',e=>{if(e.target===$('cameraModal'))closeCamera();});
+window.addEventListener('resize',()=>{if(cropImage&&$('cameraModal').classList.contains('open'))setupCropCanvas();});
 $('uploadBtn').addEventListener('click',()=>{const file=$('uploadFile').files[0];if(!file){alert('Choose an image or PDF first.');return;}sendFile(file,file.name);});
 $('exportBtn').addEventListener('click',exportPdf);
 $('folderName').addEventListener('keydown',event=>{if(event.key==='Enter')createFolder();});
